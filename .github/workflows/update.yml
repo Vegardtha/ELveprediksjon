@@ -10,7 +10,7 @@ on:
     branches: [main]
 
 permissions:
-  contents: read
+  contents: write # arkiv-grenen (prognosearkiv for etterprøving)
   pages: write
   id-token: write
 
@@ -69,6 +69,23 @@ jobs:
       - uses: actions/upload-pages-artifact@v5
         with:
           path: frontend/dist
+
+      # Hver prognose lagres på grenen «arkiv» (aldri flettet inn i main) for etterprøving med
+      # scripts/verify_live.py. Feiler arkiveringen, publiseres siden likevel.
+      - name: Arkiver prognosen
+        continue-on-error: true
+        run: |
+          dir="$RUNNER_TEMP/arkiv"
+          if git fetch --depth=1 origin arkiv:refs/remotes/origin/arkiv; then
+            git worktree add -B arkiv "$dir" origin/arkiv
+          else
+            git worktree add --orphan -b arkiv "$dir"
+          fi
+          uv run --directory backend python scripts/archive_run.py "$dir" "$GITHUB_SHA"
+          cd "$dir"
+          git add -A
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "Prognose $(date -u +%Y-%m-%dT%H:%M) (${GITHUB_SHA::7})"
+          git push origin arkiv
 
   # Egen jobb: deploy-pages i samme jobb som opplastingen fant av og til ikke pakken
   # («No artifacts named github-pages»), og kan nå kjøres på nytt uten ny prognose.

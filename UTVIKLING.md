@@ -27,6 +27,9 @@ Kort logg over stegene, fra start til nå, og hva som kommer. Detaljer om modell
 | 09.11 | Mer kapasitet (31 → 63 → 127 blader) og lik vekt per stasjon testet i `eval_fast.py` | 127 blader best i alle halvår; lik vekt ingen gevinst |
 | 10.11 | Driftsmodell med 145 stasjoner og 127 blader | De 55 gamle dag 5: 0.699 → 0.707; nye 90: 0.648; timer 48 t: 0.781 → 0.791. Jori dårligere. Modellfilene 65 → 360 MB |
 | 10.11 | 90 nye stasjoner publisert (391 seksjoner); én stasjon med feil stopper ikke lenger kjøringen; 8 parallelle hentinger og 45 min grense | Full kjøring uten hurtiglager: 14 min lokalt |
+| 13.11 | Publisering i egen jobb med ett nytt forsøk | To kjøringer feilet fordi GitHub ikke fant Pages-pakken |
+| 09.12 | Etterprøving av den eneste lagrede live-prognosen (10.11, 141 stasjoner) | Feil dag 5: 15 % mot 29 % for «ingen endring»; 40 % lavere feil dag 3–9. p10–p90 for smalt (70–80 %), nedgang og store stigninger undervurderes |
+| 09.12 | Prognosearkiv: hver kjøring lagres per stasjon på grenen `arkiv` (`archive_run.py`, ~65 kB), etterprøves med `verify_live.py` | |
 
 **Testet og forkastet:** egen MET Nordic-nedbør dag 1–2, prognoseflagg uten vekting, 5× vekt på prognoserader
 (tregere nedgang etter topper), feltsignatur i timesmodellen.
@@ -47,6 +50,8 @@ Kort logg over stegene, fra start til nå, og hva som kommer. Detaljer om modell
 
 ## Videre
 
-1. **Følge med på driftsjobben** med 145 stasjoner (ca. 13 min henting uten GTS-hurtiglager; grense 45 min).
-2. **Mindre modellfiler** (komprimering eller utenfor git), siden hver ny trening legger ~360 MB til repoet.
-3. **Resten av tiltakene,** i rekkefølgen 7 → 6 → 4 → 5 → 8 → 9.
+1. **Etterprøve live-prognosene** med `uv run python scripts/verify_live.py` når arkivet har noen uker med kjøringer
+   (`--by version` skiller modellversjoner). Arkivet vokser ~100 MB i året; kan tynnes ut ved behov.
+2. **Følge med på driftsjobben** med 145 stasjoner (ca. 13 min henting uten GTS-hurtiglager; grense 45 min).
+3. **Mindre modellfiler** (komprimering eller utenfor git), siden hver ny trening legger ~360 MB til repoet.
+4. **Resten av tiltakene,** i rekkefølgen 7 → 6 → 4 → 5 → 8 → 9.
