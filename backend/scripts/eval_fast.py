@@ -11,6 +11,8 @@ Metrikker per variant og horisont:
   RMSE     i log-vannføring på dager der elva steg (opp) eller falt (ned) mer enn 0.2 (ca. 20 %) over horisonten
   NSE      snitt av NSE per stasjon over alle testperiodene samlet (som i MODELL.md)
   dNSE     endring mot første variant per periode (snitt ± standardavvik over periodene)
+  NSE_spring  snitt av NSE per stasjon for mål i april–juni (snøsmelting)
+  rmse_snow   RMSE der feltet har minst 20 mm snø (rmse_rise_snow: bare stigning > 0.2)
   rec_bias median feil i log-vannføring (modell − fasit) i tørr resesjon etter flomtopp; > 0 er for treg nedgang
 Skriver data/eval/fast_<navn>.json.
 
@@ -42,6 +44,9 @@ GROUPS = {
     "dyn": ("dlq_max7", "days_since_max"),
     "sig": ("sig_rec", "sig_rec_hi", "sig_flash", "sig_lq_range", "sig_rec_loga", "sig_rec_b", "sig_q01"),
     "rec": ("rec_h", "rec_h_now"),
+    "snow": ("melt_fsum", "melt_flast2", "ros_fsum", "liq_fsum", "swe_fh", "melt_frac"),
+    "noise": ("noise",),
+    "melt": ("melt_fsum", "melt_flast2", "ros_fsum"),
     "up": ("up_share", "up_rel0", "up_rel_anom", "up_dlq1", "up_dlq3", "up_dlq_now", "up_dlq_now6h"),
 }
 
@@ -67,6 +72,11 @@ VARIANTS = {
     "prod_bal": dict(groups=("fc", "dyn", "sig", "rec", "up"), w_fc=2, w_ev=3, bal=True),
     "prod_l63_bal": dict(groups=("fc", "dyn", "sig", "rec", "up"), w_fc=2, w_ev=3, bal=True,
                          params={"max_leaves": 63}),
+    # snøsmelting framover fra graddagsmodell (features._snow_forward), oppå driftsoppsettet med 127 blader
+    "prod_snow": dict(groups=("fc", "dyn", "sig", "rec", "up", "snow"), w_fc=2, w_ev=3, params={"max_leaves": 127}),
+    # kontroll: én kolonne med tilfeldige tall viser hvor mye NSE svinger bare av at trærne bygges annerledes
+    "prod_noise": dict(groups=("fc", "dyn", "sig", "rec", "up", "noise"), w_fc=2, w_ev=3, params={"max_leaves": 127}),
+    "prod_melt": dict(groups=("fc", "dyn", "sig", "rec", "up", "melt"), w_fc=2, w_ev=3, params={"max_leaves": 127}),
     "trees1500": dict(params={"n_estimators": 1500}),
     "leaves63": dict(params={"max_leaves": 63}),
 }
@@ -83,6 +93,8 @@ p = argparse.ArgumentParser()
 p.add_argument("--variants", default="base,wx_fc,wx_fc_w5,sig,wx_fc_w5_sig")
 p.add_argument("--horizons", default="2,4,7")
 p.add_argument("--name", default="latest")
+p.add_argument("--dump", action="store_true", help="lagre testradene med prediksjon per variant (data/eval/fast_<navn>_h<h>.parquet)")
+p.add_argument("--folds", help="bare disse periodene, f.eks. 3 eller 0,3 (0 = første)")
 args = p.parse_args()
 variants = args.variants.split(",")
 horizons = [int(h) for h in args.horizons.split(",")]
@@ -101,12 +113,15 @@ for h in horizons:
     mixed = features.dataset(stations, h, "wx_mixed", fc_model=FC_MODEL, sig_until=SIG_UNTIL, upstream=True)
     real = features.dataset(stations, h, "wx_fc", fc_model=FC_MODEL, sig_until=SIG_UNTIL, upstream=True)
     assert (mixed["date"].values == real["date"].values).all()
+    mixed["noise"] = real["noise"] = np.random.default_rng(h).normal(size=len(mixed))
     print(f"h={h}: {len(mixed)} rader ({time.perf_counter() - t0:.0f}s)", flush=True)
     target_date = mixed["date"] + pd.Timedelta(days=h)
     pred = {v: np.full(len(real), np.nan) for v in variants}
     in_test = np.zeros(len(real), bool)
     fold_of = np.full(len(real), -1)
     for i, (a, b) in enumerate(FOLDS):
+        if args.folds and str(i) not in args.folds.split(","):
+            continue
         tr = (target_date < a).to_numpy()  # målet må ligge før testperioden
         te = ((real["date"] >= a) & (real["date"] < b) & real["rr_fsum"].notna()).to_numpy()
         if not te.any():
@@ -132,6 +147,8 @@ for h in horizons:
                   f" test {te.sum()} ({time.perf_counter() - t1:.0f}s)", flush=True)
 
     t = real[in_test].reset_index(drop=True)
+    if args.dump:
+        t.assign(**{f"pred_{v}": pred[v][in_test] for v in variants}).to_parquet(DATA / "eval" / f"fast_{args.name}_h{h}.parquet")
     rec = rec_mask(t, h)
     lys = rec & (t["station"] == "7.29.0").to_numpy()
     res = {}
@@ -140,12 +157,17 @@ for h in horizons:
         qhat = np.expm1(t["lq0"].to_numpy() + yhat)
         per_st = {st: nse(g["q_true"].to_numpy(), qhat[g.index])
                   for st, g in t.groupby("station", observed=True)}
-        per_fold = []
+        per_fold, per_st_fold = [], {}
         for i in range(len(FOLDS)):
             s = fold_of[in_test] == i
             if s.any():
-                per_fold.append(float(np.mean([nse(g["q_true"].to_numpy(), qhat[g.index])
-                                               for _, g in t[s].groupby("station", observed=True)])))
+                fs = {str(st): nse(g["q_true"].to_numpy(), qhat[g.index]) for st, g in t[s].groupby("station", observed=True)}
+                per_st_fold[i] = fs
+                per_fold.append(float(np.mean(list(fs.values()))))
+        spring = (t["date"] + pd.Timedelta(days=h)).dt.month.isin([4, 5, 6]).to_numpy()
+        snowy = (t["swe0"] >= 20).to_numpy()
+        per_st_spring = [nse(g["q_true"].to_numpy(), qhat[g.index]) for _, g in t[spring].groupby("station", observed=True)
+                         if len(g) > 30]
         err = yhat - t["y"].to_numpy()
         y = t["y"].to_numpy()
         rmse = lambda s: float(np.sqrt(np.mean(err[s] ** 2)))
@@ -153,16 +175,20 @@ for h in horizons:
                   "NSE_old": float(np.mean([x for k, x in per_st.items() if k in OLD])),
                   "NSE_new": float(np.mean([x for k, x in per_st.items() if k not in OLD])),
                   "rmse_rise": rmse(y > 0.2), "rmse_fall": rmse(y < -0.2), "rmse_all": rmse(np.ones_like(y, bool)),
+                  "NSE_spring": float(np.nanmean(per_st_spring)),
+                  "rmse_rise_snow": rmse((y > 0.2) & snowy), "rmse_snow": rmse(snowy),
                   "rec_bias": float(np.median(err[rec])), "rec_n": int(rec.sum()),
                   "lysaker_rec_bias": float(np.median(err[lys])) if lys.any() else None,
-                  "per_station": {str(k): float(x) for k, x in per_st.items()}}
+                  "per_station": {str(k): float(x) for k, x in per_st.items()},
+                  "per_station_fold": {i: {k: float(x) for k, x in fs.items()} for i, fs in per_st_fold.items()}}
     base = res[variants[0]]["NSE_fold"]
     for v in variants:
         d = np.array(res[v]["NSE_fold"]) - np.array(base)
         res[v]["dNSE"] = [float(d.mean()), float(d.std())]
         print(f"h={h} {v:14s} NSE {res[v]['NSE']:.3f} (gamle {res[v]['NSE_old']:.3f}, nye {res[v]['NSE_new']:.3f})  dNSE {d.mean():+.3f} ± {d.std():.3f}  "
               f"perioder {' '.join(f'{x:.3f}' for x in res[v]['NSE_fold'])}  RMSE opp {res[v]['rmse_rise']:.3f} "
-              f"ned {res[v]['rmse_fall']:.3f}  rec_bias {res[v]['rec_bias']:+.3f} "
+              f"ned {res[v]['rmse_fall']:.3f}  vår-NSE {res[v]['NSE_spring']:.3f}  RMSE snø {res[v]['rmse_snow']:.3f} "
+              f"(opp {res[v]['rmse_rise_snow']:.3f})  rec_bias {res[v]['rec_bias']:+.3f} "
               f"(Lysaker {res[v]['lysaker_rec_bias']})", flush=True)
     results[h] = res
 

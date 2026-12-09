@@ -121,7 +121,45 @@ def _future_wx(df: pd.DataFrame, h: int, fc: pd.DataFrame | None, mixed: bool = 
     f["tm_f1"] = tm[1]
     f["pdd_fsum"] = T.clip(lower=0).sum(axis=1, min_count=h)  # graddager → snøsmelting
     f["rain_fsum"] = R.where(T.values > 0.5, 0).sum(axis=1, min_count=h)
+    f = f.join(_snow_forward(df["swe"], R.to_numpy(float), T.to_numpy(float)))
     return f
+
+
+DDF, T_MELT, T_RAIN = 3.5, 0.0, 0.5  # mm/°C/døgn, °C, °C
+
+
+def _snow_forward(swe0: pd.Series, R: np.ndarray, T: np.ndarray) -> pd.DataFrame:
+    """Graddagsmodell for snøen i feltet framover, startet fra seNorges snømengde i dag.
+
+    Treet ser ellers bare snø nå og temperatur framover hver for seg, og må selv finne at smeltingen
+    begrenses av snøen som ligger. Her regnes det ut: smelting = min(snø, DDF · graddager), nedbør
+    under T_RAIN legges til snøen, regn på snødekke telles for seg (det renner fort av)."""
+    # Hull i vær eller snø fylles i stedet for å gi NaN: manglende verdier her var så sjeldne i treningen at
+    # XGBoost lærte en tilfeldig retning for dem (i eval_fast ga ett manglende temperaturdøgn +0.9 i log-q).
+    swe0 = swe0.ffill(limit=7).fillna(0.0)
+    with np.errstate(all="ignore"):
+        T = np.where(np.isnan(T), np.nanmean(T, axis=1, keepdims=True), T)
+    T, R = np.nan_to_num(T, nan=0.0), np.nan_to_num(R, nan=0.0)
+    s = swe0.to_numpy(float).copy()
+    n, h = R.shape
+    melt, ros = np.zeros((n, h)), np.zeros((n, h))
+    for k in range(h):
+        r, t = R[:, k], T[:, k]
+        s += np.where(t <= T_RAIN, r, 0.0)
+        m = np.minimum(s, DDF * np.clip(t - T_MELT, 0, None))
+        s -= m
+        melt[:, k] = m
+        ros[:, k] = np.where((t > T_RAIN) & (s > 5), r, 0.0)
+    rain = np.where(T > T_RAIN, R, 0.0)
+    out = pd.DataFrame({
+        "melt_fsum": melt.sum(axis=1),
+        "melt_flast2": melt[:, -2:].sum(axis=1),  # smelting de siste døgnene før målet slår mest ut
+        "ros_fsum": ros.sum(axis=1),
+        "liq_fsum": melt.sum(axis=1) + rain.sum(axis=1),  # regn + smelting: vannet som når bakken
+        "swe_fh": s,
+        "melt_frac": melt.sum(axis=1) / (swe0.to_numpy(float) + 1),
+    }, index=swe0.index)
+    return out
 
 
 def _nowcast(hq: pd.Series, index: pd.DatetimeIndex, hour: int) -> pd.DataFrame:
