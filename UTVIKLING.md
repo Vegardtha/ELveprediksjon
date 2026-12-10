@@ -30,6 +30,7 @@ Kort logg over stegene, fra start til nå, og hva som kommer. Detaljer om modell
 | 13.11 | Publisering i egen jobb med ett nytt forsøk | To kjøringer feilet fordi GitHub ikke fant Pages-pakken |
 | 09.12 | Etterprøving av den eneste lagrede live-prognosen (10.11, 141 stasjoner) | Feil dag 5: 15 % mot 29 % for «ingen endring»; 40 % lavere feil dag 3–9. p10–p90 for smalt (70–80 %), nedgang og store stigninger undervurderes |
 | 09.12 | Prognosearkiv: hver kjøring lagres per stasjon på grenen `arkiv` (`archive_run.py`, ~65 kB), etterprøves med `verify_live.py` | |
+| 10.12 | Snøsmelting i prognoseperioden: graddagsmodell fra dagens snømengde (`_snow_forward`), 6 nye features i døgnmodellen | `eval_fast.py`: NSE dag 5 0.681 → 0.689, dag 8 0.533 → 0.546; vår dag 8 0.493 → 0.516. Likt eller bedre i alle halvår unntatt høst 2026 dag 8 (0.278 → 0.272). Driftsmodell med 143 stasjoner (to fjernet som duplikater 10.11): `calibrate.py` dag 5 0.671, dag 8 0.513, som før; timesmodellen uendret |
 
 **Testet og forkastet:** egen MET Nordic-nedbør dag 1–2, prognoseflagg uten vekting, 5× vekt på prognoserader
 (tregere nedgang etter topper), feltsignatur i timesmodellen.
@@ -42,7 +43,7 @@ Kort logg over stegene, fra start til nå, og hva som kommer. Detaljer om modell
 | 2 | Prognoseflagg og vekting av prognoserader | Gjort (2×), pluss hendelsesvekt 3× |
 | 3 | Oppstrømsstasjoner som features | Gjort (liten gevinst) |
 | 4 | Hyperparametre / én modell for alle kvantiler | Delvis: 127 blader (10.11) |
-| 5 | Snøsmelting som egen feature | Gjenstår |
+| 5 | Snøsmelting som egen feature | Gjort (10.12); høydelag og snødekt andel gjenstår |
 | 6 | Sjekk ledetid i prognosearkivet (dag 2–3, dag 9) | Gjenstår |
 | 7 | Bedre kalibrering (kryssvalidert, skalert med bredde) | Gjenstår; dekning 76–82 % mot 80 % |
 | 8 | Skalaforskjell i nedbør seNorge vs. prognoser | Gjenstår |
@@ -54,4 +55,4 @@ Kort logg over stegene, fra start til nå, og hva som kommer. Detaljer om modell
    (`--by version` skiller modellversjoner). Arkivet vokser ~100 MB i året; kan tynnes ut ved behov.
 2. **Følge med på driftsjobben** med 145 stasjoner (ca. 13 min henting uten GTS-hurtiglager; grense 45 min).
 3. **Mindre modellfiler** (komprimering eller utenfor git), siden hver ny trening legger ~360 MB til repoet.
-4. **Resten av tiltakene,** i rekkefølgen 7 → 6 → 4 → 5 → 8 → 9.
+4. **Resten av tiltakene,** i rekkefølgen 7 → 6 → 4 → 8 → 9.

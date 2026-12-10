@@ -29,8 +29,14 @@ målestasjon og deles av alle seksjonene som bruker samme stasjon.
   - snømengde og endring i snø, regn + snøsmelting og HBV-avrenning, markvann og grunnvann
   - årstid (sin/cos av dagnummer)
 - **Features om framtiden (været):** nedbør per døgn fram til h, total nedbør, største døgnnedbør,
-  snittemperatur, positive graddager (snøsmelting) og nedbør som faller som regn. `wx_fc` sier om været er en ekte
+  snittemperatur, positive graddager og nedbør som faller som regn. `wx_fc` sier om været er en ekte
   prognose (1, alltid i drift) eller fasit (0).
+- **Snøsmelting i prognoseperioden:** en enkel graddagsmodell (3.5 mm/°C/døgn, smelting over 0 °C, regn over
+  0.5 °C) starter fra dagens snømengde (SWE) og kjøres over prognosedøgnene. Den gir smelting i sum og de siste
+  to døgnene, regn på snø, regn + smelting, snø igjen ved T+h og andel av snøen som smelter. Smeltingen er
+  begrenset av snøen som finnes, så varme dager uten snø gir ikke falsk smelteflom, slik graddagene alene kunne.
+  Hull i vær eller snø fylles (snø fra siste dag i inntil 7 døgn, ellers 0); NaN ga feil retning i trærne.
+  I `eval_fast.py`: NSE dag 5 0.681 → 0.689 og dag 8 0.533 → 0.546; vår (april–juni) dag 8 0.493 → 0.516.
 - **Feltsignatur per stasjon** (beregnet fra stasjonens egen historikk): typisk fall per døgn i tørt vær, også
   etter flomtopper, hvor raskt elva svinger (Richards–Baker) og spennet i vannføring. I tillegg en resesjonskurve
   −dq/dt = a·qᵇ, som gir `rec_h`: hvor elva havner etter h døgn hvis det holder seg tørt. Signaturen lagres i

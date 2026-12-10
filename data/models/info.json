@@ -1,13 +1,13 @@
 {
- "trained_at": "2026-11-10T09:21:52.505147",
- "train_seconds": 65808.3997068,
+ "trained_at": "2026-12-10T15:58:31.693281",
+ "train_seconds": 11303.962497700006,
  "weather": "wx_mixed",
  "fc_model": "metno_seamless",
  "library": "xgboost 3.2.0",
  "device": "cuda",
- "stations": 145,
+ "stations": 143,
  "signatures": true,
  "w_fc": 2.0,
  "w_event": 3.0,
- "upstream": 31
+ "upstream": 30
 }
