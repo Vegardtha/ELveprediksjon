@@ -31,6 +31,9 @@ SIGNATURES = True
 # vannføring ved nærmeste målestasjon oppstrøms (elvepred.upstream), for stasjonene som har en
 UPSTREAM = True
 W_FC, W_EVENT = 2.0, 3.0
+# Tillegg fra features.OPTIONS, valgt med scripts/compare.py. Tom = oppsettet før 25.12.2026.
+OPTS = ("next", "today")
+COMPRESS = 3  # zlib i joblib: modellfilene blir en tredel så store, og treffer likt
 
 
 def event(d: pd.DataFrame) -> np.ndarray:
@@ -82,16 +85,17 @@ def train_all(stations: list[str] | None = None) -> dict:
     ups = {st: p for st, p in upstream.pairs().items() if st in stations} if UPSTREAM else {}
     for h in features.HORIZONS:
         d = features.dataset(stations, h, WEATHER, fc_model=FC_MODEL, sig_until=SIGNATURES or None,
-                             upstream=UPSTREAM)
+                             upstream=UPSTREAM, opts=OPTS)
         cols = [c for c in d.columns if c not in features.NON_FEATURES]
         w = weights(d)
         for name, a in QUANTILES.items():
             m = fit_quantile(d[cols], d["y"], a, N_ESTIMATORS, sample_weight=w)
-            joblib.dump({"model": m, "cols": cols, "stations": stations, "signatures": sigs, "upstream": ups},
-                        MODELS / f"h{h}_{name}.joblib")
+            joblib.dump({"model": m, "cols": cols, "stations": stations, "signatures": sigs, "upstream": ups,
+                         "opts": OPTS},
+                        MODELS / f"h{h}_{name}.joblib", compress=COMPRESS)
     info = {"trained_at": pd.Timestamp.now().isoformat(), "train_seconds": time.perf_counter() - t0,
             "weather": WEATHER, "fc_model": FC_MODEL, "library": f"xgboost {xgb.__version__}", "device": DEVICE,
             "stations": len(stations), "signatures": SIGNATURES, "w_fc": W_FC, "w_event": W_EVENT,
-            "upstream": len(ups)}
+            "upstream": len(ups), "opts": list(OPTS)}
     (MODELS / "info.json").write_text(json.dumps(info, indent=1))
     return info

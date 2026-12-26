@@ -7,6 +7,7 @@ import threading
 import time
 
 import httpx
+import numpy as np
 import pandas as pd
 from pyproj import Transformer
 
@@ -106,29 +107,61 @@ def era5_hourly(station: str, start: str, end: str, wait_daily: bool = True) -> 
     return df
 
 
-def daily_forecasts(h: pd.DataFrame, horizons=range(2, 10)) -> pd.DataFrame:
+MAX_LEAD = LEADS[-1]
+TARGET_HOURS = ((18, 6), (6, 12), (12, 18), (18, 23))  # UTC: kvelden og natta før måldøgnet, og tre deler av det
+
+
+def _lead(day: int, hour: int | None) -> np.ndarray:
+    """Ledetid i arkivet (hele døgn) for hver av de 24 timene `day` døgn etter utstedelsesdagen.
+
+    `hour` er klokkeslettet prognosen utstedes. Arkivet har bare hele døgn, så vi tar det nærmeste: kl. 03 er det
+    21–44 timer til i morgen (1 døgn før kl. 15, 2 døgn etter), kl. 21 er det 3–26 timer (0 eller 1 døgn). Uten
+    `hour` brukes forskjellen i dato, som ga for godt vær til kjøringer om natta og for dårlig om kvelden."""
+    if hour is None:
+        return np.full(24, min(max(day, 0), MAX_LEAD))
+    return np.clip(np.floor((24 * day + np.arange(24) - hour) / 24 + 0.5), 0, MAX_LEAD).astype(int)
+
+
+def daily_forecasts(h: pd.DataFrame, horizons=range(2, 11), hour: int | None = None) -> pd.DataFrame:
     """Døgnprognoser per utstedelsesdag t (i går), slik features.py forventer.
 
     GTS/seNorge stempler et døgn på slutten: dato T = 06 UTC T-1 til 06 UTC T. Kolonne
     rr_fc{k}/tm_fc{k} er prognosen for GTS-døgn t+k fra kjøringen i dag (t+1). Timer på dato X
     har da ledetid X-(t+1) døgn: k-2 for timene på T-1, k-1 for timene på T. k=1 (fram til 06 UTC
     i dag) er allerede observert og tas fra GTS. Ledetid over 7 settes til 7 (arkivets grense),
-    svakt optimistisk for k=9.
+    svakt optimistisk for k=9 og 10. Med `hour` (utstedelsestimen) velges ledetiden time for time (`_lead`).
+
+    rr_h{h}_{j} er regnet rundt måldøgnet T = t+h, delt i TARGET_HOURS. Vannføringsdøgnet går fra midnatt til
+    midnatt, så regnet etter 06 UTC på selve måldøgnet ligger i GTS-døgnet *etter* (k = h+1).
     """
-    hour, day = h.index.hour, h.index.normalize()
-    late, early = hour >= 6, hour < 6
+    first = h.index.min().normalize() - pd.Timedelta(days=1)  # utstedt første dag i arkivet: t er dagen før
+    last = h.index.max().normalize()
+    grid = pd.date_range(first, last + pd.Timedelta(hours=23), freq="h")
+    days = pd.date_range(first, last, freq="D")
+    x = h.reindex(grid)
+    A = {v: x[[f"{v}_l{n}" for n in LEADS]].to_numpy(dtype=float).reshape(len(days), 24, len(LEADS))
+         for v in ("rr", "tm")}
+    H24 = np.arange(24)
+
+    def on(var: str, ahead: int, day: int) -> np.ndarray:
+        """(døgn t, 24 timer) for datoen `ahead` døgn etter t, med ledetid `day` døgn fra utstedelsen."""
+        a = A[var][:, H24, _lead(day, hour)]
+        return np.concatenate([a[ahead:], np.full((min(ahead, len(a)), 24), np.nan)])
+
     out = {}
-    for var, agg in (("rr", "sum"), ("tm", "mean")):
+    for var, agg in (("rr", np.nansum), ("tm", np.nanmean)):
         for k in horizons:
-            a = h.loc[late, f"{var}_l{min(k - 2, 7)}"]
-            b = h.loc[early, f"{var}_l{min(k - 1, 7)}"]
-            # begge deler indekseres på GTS-døgnet T: dato+1 for sene timer, samme dato for tidlige
-            v = pd.concat([a.set_axis(day[late] + pd.Timedelta(days=1)), b.set_axis(day[early])])
-            g = v.groupby(level=0)
-            daily = g.agg(agg).where(g.count() >= 20)
-            daily.index = daily.index - pd.Timedelta(days=k)  # indekser på utstedelsesdag t
-            out[f"{var}_fc{k}"] = daily
-    return pd.DataFrame(out).sort_index()
+            v = np.concatenate([on(var, k - 1, k - 2)[:, 6:], on(var, k, k - 1)[:, :6]], axis=1)
+            ok = (~np.isnan(v)).sum(axis=1) >= 20
+            r = np.full(len(days), np.nan)
+            r[ok] = agg(v[ok], axis=1)
+            out[f"{var}_fc{k}"] = r
+    for hz in range(1, max(horizons)):
+        eve, day = on("rr", hz - 1, hz - 2), on("rr", hz, hz - 1)
+        out[f"rr_h{hz}_0"] = eve[:, TARGET_HOURS[0][0]:].sum(axis=1) + day[:, :TARGET_HOURS[0][1]].sum(axis=1)
+        for j, (a, b) in enumerate(TARGET_HOURS[1:], 1):
+            out[f"rr_h{hz}_{j}"] = day[:, a:b].sum(axis=1)
+    return pd.DataFrame(out, index=days)
 
 
 LIVE_URL = "https://api.open-meteo.com/v1/forecast"

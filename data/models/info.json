@@ -1,6 +1,6 @@
 {
- "trained_at": "2026-12-10T15:58:31.693281",
- "train_seconds": 11303.962497700006,
+ "trained_at": "2026-12-26T03:26:38.128290",
+ "train_seconds": 5190.820387699874,
  "weather": "wx_mixed",
  "fc_model": "metno_seamless",
  "library": "xgboost 3.2.0",
@@ -9,5 +9,9 @@
  "signatures": true,
  "w_fc": 2.0,
  "w_event": 3.0,
- "upstream": 30
+ "upstream": 30,
+ "opts": [
+  "next",
+  "today"
+ ]
 }

@@ -1,6 +1,6 @@
 """Timesprognose 1–48 timer fram, fra siste timesmåling (utstedelsestid T, UTC).
 
-Én felles LightGBM-modell per kvantil der horisonten k (timer) er en feature, og målet er
+Én felles XGBoost-modell per kvantil der horisonten k (timer) er en feature, og målet er
 y = log1p(q[T+k]) - log1p(q[T]). Vær kommer fra MET Nordic-prognoser per time (Open-Meteo),
 så treningen er begrenset til prognosearkivet (fra mars 2024).
 
@@ -11,7 +11,7 @@ kl. 12 UTC, siden dagens kjøringer da stort sett ikke finnes ennå). Timer før
 import numpy as np
 import pandas as pd
 
-from elvepred import features
+from elvepred import calendar_no, features, upstream
 from elvepred.settings import DATA
 
 PAST = 72  # timer historikk i nedbørvinduet
@@ -19,7 +19,18 @@ MAX_K = 48
 K_TRAIN = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 18, 21, 24, 28, 32, 36, 40, 44, 48]
 ISSUE_STEP = 3  # timer mellom utstedelser i trening
 NON_FEATURES = ("time", "y", "q0", "q_true")
+# Avstand til og tid siden siste topp, og resesjonskurven, hjelper døgnmodellen, men ga ingen gevinst her (2026-11-02)
+NO_GAIN = ("dlq_max72", "h_since_max72", "rec_k")
+# Early stopping stoppet p50 etter ~125 trær og ga klart dårligere test (NSE 24 t 0.69 mot 0.78 med 600)
+N_TREES = 800
+W_EVENT = 3.0  # vekt på hendelser i treningen, som i døgnmodellen (bestemt av features)
 GTS_COLS = ("swe", "gwb_sssrel", "gwb_q")
+LOOK_BACK = 8 * 24  # timer med målinger som trengs: samme time i forrige uke, pluss litt
+RESERVOIRS = (3, 8, 24, 72)  # tømmetid i timer; gammelt regn teller mindre jo lenger siden det falt
+# Inndata lagt til 25.12.2026. Modeller trent før det velger sine egne kolonner og merker ikke forskjell.
+ADDED = ("same_hour", "same_hour2", "same_week", "dow_k", "free_k", "melt_f", "melt_k12", "melt_p24",
+         "up_level", *(f"up_d{h}h" for h in (1, 3, 6, 12, 24)),
+         *(f"res{t}" for t in RESERVOIRS), *(f"res{t}_old" for t in RESERVOIRS))
 # Historikk før prognosearkivet: utstedelser rundt kraftige nedbørsdøgn (seNorge), med fasitvær per time fra
 # seNorge-døgnnedbøren fordelt etter ERA5 (`truth_weather`). Utvalget bestemmes av nedbøren, som er en feature,
 # ikke av vannføringen, så modellen ikke lærer at kraftig regn alltid gir flom.
@@ -27,6 +38,13 @@ HISTORY_START = "1990-01-01"
 WET_MM, WET_QUANTILE = 15.0, 0.99  # våte døgn: nedbør ≥ max(15 mm, 99-persentilen for stasjonen)
 WET_ISSUES = (-2, 1)  # utstedelsesdager rundt et vått døgn (døgn d dekker 06 UTC d-1 til 06 UTC d)
 ERA5_PAD = (-5, 1)  # ERA5 trengs også for nedbørvinduet før (72 t) og etter (48 t) utstedelsene
+
+
+def load_upstream(station: str) -> pd.Series | None:
+    """Timesvannføring ved nærmeste stasjon oppstrøms, eller None."""
+    p = upstream.pairs().get(station)
+    f = DATA / "raw" / "hydapi_hourly" / f"{p[0]}.parquet" if p else None
+    return pd.read_parquet(f)["q"] if f and f.exists() else None
 
 
 def load(station: str) -> tuple[pd.Series, pd.DataFrame, pd.DataFrame]:
@@ -90,14 +108,64 @@ def _window(a: np.ndarray, idx: np.ndarray, lead: np.ndarray) -> np.ndarray:
     return out
 
 
+def event(d: pd.DataFrame) -> np.ndarray:
+    """Meldt regn ≥ 10 mm innen k, endring ≥ 5 % siste 6 t, eller nær en topp godt over 72-timerssnittet."""
+    return ((d["rr_f"] >= 10) | (d["dlq6h"].abs() >= 0.05)
+            | (d["dlq_max72"] > -0.05) & (d["lq_max24"] - d["lq_mean72"] > 0.2)).to_numpy()
+
+
+def weights(d: pd.DataFrame, w_event: float = W_EVENT) -> np.ndarray:
+    return 1 + (w_event - 1) * event(d)
+
+
+def day_means(q: pd.Series, issues: pd.DatetimeIndex, path: np.ndarray, days: pd.DatetimeIndex) -> np.ndarray:
+    """Døgnmiddelet (m³/s) på datoene `days`: målingene `q` til og med hver utstedelse T, deretter timesprognosen.
+
+    path: (utstedelser, MAX_K) i m³/s for T+1..T+MAX_K. Døgnet går fra midnatt til midnatt norsk vintertid (23–22 UTC),
+    som i HydAPI. NaN når mer enn fire av timene mangler: timesmodellen rekker over dag 1 og 2, og om kvelden dag 3."""
+    k = ((days - pd.Timedelta(hours=1) - issues) // pd.Timedelta(hours=1)).to_numpy()[:, None] + np.arange(24)
+    at = issues.to_numpy()[:, None] + k * np.timedelta64(1, "h")
+    seen = q.reindex(pd.DatetimeIndex(at.ravel())).to_numpy(float).reshape(at.shape)
+    ahead = np.where(k <= MAX_K, path[np.arange(len(k))[:, None], np.clip(k, 1, MAX_K) - 1], np.nan)
+    v = np.where(k <= 0, seen, ahead)
+    n = (~np.isnan(v)).sum(axis=1)
+    return np.where(n >= 20, np.nansum(v, axis=1) / np.maximum(n, 1), np.nan)
+
+
+def _reservoir(rr: np.ndarray, tau: int) -> np.ndarray:
+    """Regnet i vinduet summert time for time, der det gamle avtar med tømmetiden tau. Samme form som rr."""
+    out, s = np.empty_like(rr), 0.0
+    for j in range(rr.shape[1]):
+        s = out[:, j] = s * np.exp(-1 / tau) + rr[:, j]
+    return out
+
+
+def _added(k: int, issues: pd.DatetimeIndex, lq: np.ndarray, i: np.ndarray, melt: np.ndarray, swe: np.ndarray,
+           res: dict[int, np.ndarray]) -> dict[str, np.ndarray]:
+    """Inndata for time T+k: rytmen i elva, smelting begrenset av snøen, og regnet veid etter hvor lenge siden det falt."""
+    at = issues + pd.Timedelta(hours=k)
+    last = i + k - 24 * ((k - 1) // 24 + 1)  # samme klokkeslett i siste målte døgn: smelterytme og kraftverkskjøring
+    out = {"same_hour": lq[last] - lq[i], "same_hour2": lq[last - 24] - lq[i], "same_week": lq[i + k - 168] - lq[i],
+           "dow_k": at.day_of_week.to_numpy(float), "free_k": calendar_no.free(at).astype(float),
+           "melt_f": np.minimum(melt[:, PAST:PAST + k].sum(axis=1), swe),
+           "melt_k12": np.minimum(melt[:, PAST + k - 12:PAST + k].sum(axis=1), swe),
+           "melt_p24": np.minimum(melt[:, PAST - 24:PAST].sum(axis=1), swe)}
+    for tau, s in res.items():  # alt regnet, og det som er igjen av regnet før T
+        out[f"res{tau}"], out[f"res{tau}_old"] = s[:, PAST + k - 1], s[:, PAST - 1] * np.exp(-k / tau)
+    return out
+
+
 def build(q: pd.Series, fc: pd.DataFrame, g: pd.DataFrame, issues: pd.DatetimeIndex, ks=K_TRAIN,
-          with_target: bool = True, sig: dict | None = None, wx_fc: float = 1.0) -> pd.DataFrame:
+          with_target: bool = True, sig: dict | None = None, wx_fc: float = 1.0,
+          up: pd.Series | None = None) -> pd.DataFrame:
     """Én rad per (utstedelse, k). q er timesserie, fc har rr_l{N}/tm_l{N}, g er GTS per døgn.
 
     wx_fc: 1 når været er en ekte prognose (alltid i drift), 0 for fasitvær (`truth_weather`).
 
-    sig: feltsignatur (features.signature) gir faste kolonner og `rec_k`, fallet de neste k timene hvis det er tørt."""
-    start = issues.min() - pd.Timedelta(hours=PAST + 48)
+    sig: feltsignatur (features.signature) gir faste kolonner og `rec_k`, fallet de neste k timene hvis det er tørt.
+    up: timesvannføring ved stasjonen oppstrøms. En flombølge eller et slipp fra magasin bruker timer, ikke døgn, så
+    det er her den gjør nytte."""
+    start = issues.min() - pd.Timedelta(hours=max(PAST + 48, LOOK_BACK))
     end = issues.max() + pd.Timedelta(hours=MAX_K)
     grid = pd.date_range(start.floor("h"), end.ceil("h"), freq="h")
     Q = q.reindex(grid).to_numpy(dtype=float)
@@ -147,10 +215,17 @@ def build(q: pd.Series, fc: pd.DataFrame, g: pd.DataFrame, issues: pd.DatetimeIn
     for c in GTS_COLS:
         base[c] = gd[c].to_numpy()
     base["lgwb_q"] = np.log1p(base.pop("gwb_q"))
+    lu = np.log1p(up.reindex(grid).to_numpy(dtype=float)) if up is not None else np.full(len(grid), np.nan)
+    base["up_level"] = lu[i] - lq[i]
+    for h in (1, 3, 6, 12, 24):
+        base[f"up_d{h}h"] = lu[i] - lu[i - h]
+    swe0 = base["swe"].fillna(0.0).to_numpy()
+    melt = features.DDF / 24 * np.nan_to_num(np.maximum(tm, features.T_MELT))
+    res = {tau: _reservoir(np.nan_to_num(rr), tau) for tau in RESERVOIRS}
 
     rows = []
     for k in ks:
-        f = base.copy()
+        f = base.assign(**_added(k, issues, lq, i, melt, swe0, res))
         f["k"] = k
         f["rr_f"] = s(0, k)
         f["rr_k6"] = s(k - 6, k)
@@ -183,12 +258,13 @@ def dataset(stations: list[str], sigs: dict[str, dict] | None = None, history: b
     parts = []
     for st in stations:
         q, fc, g = load(st)
+        up = load_upstream(st)
         sig = (sigs or {}).get(st)
         t0 = max(fc.index.min() + pd.Timedelta(hours=PAST + 48), q.dropna().index.min() + pd.Timedelta(hours=72))
         t1 = min(fc.index.max(), q.dropna().index.max()) - pd.Timedelta(hours=1)
         issues = pd.date_range(t0.ceil("D"), t1, freq=f"{ISSUE_STEP}h")
         issues = issues[q.reindex(issues).notna().to_numpy()]
-        d = build(q, fc, g, issues, sig=sig)
+        d = build(q, fc, g, issues, sig=sig, up=up)
         if history and (tw := truth_weather(st, g)) is not None:
             start = max(q.dropna().index.min() + pd.Timedelta(hours=72), pd.Timestamp(HISTORY_START))
             days = pd.DatetimeIndex(sorted({w + pd.Timedelta(days=k) for w in wet_days(g, start)
@@ -204,7 +280,9 @@ def dataset(stations: list[str], sigs: dict[str, dict] | None = None, history: b
                 j = have.index.get_indexer(hi)
                 hi = hi[c[j + MAX_K + 1] - c[j - PAST + 1] == PAST + MAX_K]
             if len(hi):
-                d = pd.concat([build(q, tw, g, hi, sig=sig, wx_fc=0.0), d], ignore_index=True)
+                d = pd.concat([build(q, tw, g, hi, sig=sig, wx_fc=0.0, up=up), d], ignore_index=True)
+        # halverer minnebruken; XGBoost regner uansett med float32
+        d = d.astype({c: "float32" for c in d.columns if c not in ("time", "q0", "q_true")})
         d["station"] = st
         parts.append(d)
     d = pd.concat(parts, ignore_index=True)

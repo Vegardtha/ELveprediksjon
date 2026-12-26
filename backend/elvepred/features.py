@@ -13,15 +13,25 @@ Vær framover (`weather`):
 - "wx_perfect": bare nedbør og temperatur, fasit fra GTS-arkivet.
 - "wx_fc": bare nedbør og temperatur, fra arkiverte værprognoser (Open-Meteo, fra mars 2024).
 - "wx_mixed": som wx_fc der arkivet finnes, ellers fasit – for trening på lang historikk.
+
+Tillegg (`opts`, se OPTIONS): uten dem gir modulen nøyaktig de samme tallene som før, så modeller trent på det
+gamle oppsettet virker fortsatt.
 """
+from functools import lru_cache
+
 import numpy as np
 import pandas as pd
 
 from elvepred import upstream
-from elvepred.settings import DATA
+from elvepred.clients import openmeteo
+from elvepred.settings import DATA, load_stations
 
 HORIZONS = list(range(1, 10))
 HOURS = (3, 9, 15, 21)
+OPTIONS = {
+    "next": "regn, temperatur og smelting på selve måldøgnet (etter kl. 06 UTC), som ligger i neste GTS-døgn",
+    "today": "dag 1 regnes fra det som alt er målt i dag, i stedet for gårsdagens døgnmiddel",
+}
 
 
 def load_hourly(station: str) -> pd.Series:
@@ -91,6 +101,22 @@ def load_forecasts(station: str, model: str) -> pd.DataFrame | None:
     return pd.read_parquet(f) if f.exists() else None
 
 
+@lru_cache(maxsize=None)
+def issued_forecasts(station: str, model: str, hour: int | None = None) -> pd.DataFrame | None:
+    """Døgnprognosene regnet fra timesarkivet, med dag 10 og regnet time for time rundt måldøgnet
+    (`openmeteo.daily_forecasts`). `hour`: utstedelsesklokkeslettet som ledetiden regnes fra."""
+    f = DATA / "raw" / "forecasts" / model / f"{station}_hourly.parquet"
+    if not f.exists():
+        return load_forecasts(station, model)
+    return openmeteo.daily_forecasts(pd.read_parquet(f), hour=hour).astype("float32")
+
+
+@lru_cache
+def regulation() -> dict[str, float]:
+    code = {"unregulated": 0.0, "partly": 1.0, "regulated": 2.0}
+    return {r["station"]: code.get(r.get("regulation"), np.nan) for r in load_stations()}
+
+
 def _future_wx(df: pd.DataFrame, h: int, fc: pd.DataFrame | None, mixed: bool = False) -> pd.DataFrame:
     """Framtidig vær kun fra nedbør og temperatur. fc=None gir fasit (GTS-arkivet).
     k=1 (GTS-døgnet som slutter 06 UTC i dag) er observert når modellen kjører, så det tas alltid fra GTS.
@@ -128,21 +154,11 @@ def _future_wx(df: pd.DataFrame, h: int, fc: pd.DataFrame | None, mixed: bool = 
 DDF, T_MELT, T_RAIN = 3.5, 0.0, 0.5  # mm/°C/døgn, °C, °C
 
 
-def _snow_forward(swe0: pd.Series, R: np.ndarray, T: np.ndarray) -> pd.DataFrame:
-    """Graddagsmodell for snøen i feltet framover, startet fra seNorges snømengde i dag.
-
-    Treet ser ellers bare snø nå og temperatur framover hver for seg, og må selv finne at smeltingen
-    begrenses av snøen som ligger. Her regnes det ut: smelting = min(snø, DDF · graddager), nedbør
-    under T_RAIN legges til snøen, regn på snødekke telles for seg (det renner fort av)."""
-    # Hull i vær eller snø fylles i stedet for å gi NaN: manglende verdier her var så sjeldne i treningen at
-    # XGBoost lærte en tilfeldig retning for dem (i eval_fast ga ett manglende temperaturdøgn +0.9 i log-q).
-    swe0 = swe0.ffill(limit=7).fillna(0.0)
-    with np.errstate(all="ignore"):
-        T = np.where(np.isnan(T), np.nanmean(T, axis=1, keepdims=True), T)
-    T, R = np.nan_to_num(T, nan=0.0), np.nan_to_num(R, nan=0.0)
-    s = swe0.to_numpy(float).copy()
+def snow_model(swe0: np.ndarray, R: np.ndarray, T: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """(smelting, regn, regn på snø, snø igjen) per døgn framover, alle (rader, døgn). Uten hull i inndata."""
+    s = swe0.astype(float).copy()
     n, h = R.shape
-    melt, ros = np.zeros((n, h)), np.zeros((n, h))
+    melt, ros, left = np.zeros((n, h)), np.zeros((n, h)), np.zeros((n, h))
     for k in range(h):
         r, t = R[:, k], T[:, k]
         s += np.where(t <= T_RAIN, r, 0.0)
@@ -150,20 +166,85 @@ def _snow_forward(swe0: pd.Series, R: np.ndarray, T: np.ndarray) -> pd.DataFrame
         s -= m
         melt[:, k] = m
         ros[:, k] = np.where((t > T_RAIN) & (s > 5), r, 0.0)
-    rain = np.where(T > T_RAIN, R, 0.0)
-    out = pd.DataFrame({
+        left[:, k] = s
+    return melt, np.where(T > T_RAIN, R, 0.0), ros, left
+
+
+def _filled(swe0: pd.Series, R: np.ndarray, T: np.ndarray) -> tuple[pd.Series, np.ndarray, np.ndarray]:
+    # Hull i vær eller snø fylles i stedet for å gi NaN: manglende verdier her var så sjeldne i treningen at
+    # XGBoost lærte en tilfeldig retning for dem (i eval_fast ga ett manglende temperaturdøgn +0.9 i log-q).
+    swe0 = swe0.ffill(limit=7).fillna(0.0)
+    mean = np.nansum(T, axis=1, keepdims=True) / np.maximum((~np.isnan(T)).sum(axis=1, keepdims=True), 1)
+    return swe0, np.nan_to_num(R, nan=0.0), np.where(np.isnan(T), mean, T)
+
+
+def _snow_forward(swe0: pd.Series, R: np.ndarray, T: np.ndarray) -> pd.DataFrame:
+    """Graddagsmodell for snøen i feltet framover, startet fra seNorges snømengde i dag.
+
+    Treet ser ellers bare snø nå og temperatur framover hver for seg, og må selv finne at smeltingen
+    begrenses av snøen som ligger. Her regnes det ut: smelting = min(snø, DDF · graddager), nedbør
+    under T_RAIN legges til snøen, regn på snødekke telles for seg (det renner fort av)."""
+    swe0, R, T = _filled(swe0, R, T)
+    melt, rain, ros, left = snow_model(swe0.to_numpy(float), R, T)
+    return pd.DataFrame({
         "melt_fsum": melt.sum(axis=1),
         "melt_flast2": melt[:, -2:].sum(axis=1),  # smelting de siste døgnene før målet slår mest ut
         "ros_fsum": ros.sum(axis=1),
         "liq_fsum": melt.sum(axis=1) + rain.sum(axis=1),  # regn + smelting: vannet som når bakken
-        "swe_fh": s,
+        "swe_fh": left[:, -1],
         "melt_frac": melt.sum(axis=1) / (swe0.to_numpy(float) + 1),
     }, index=swe0.index)
-    return out
+
+
+def future_weather(df: pd.DataFrame, h: int, fc: pd.DataFrame | None, mixed: bool) -> tuple[np.ndarray, np.ndarray]:
+    """Nedbør og temperatur i GTS-døgnene t+1..t+h, (rader, h): prognose der den finnes og brukes, ellers fasit."""
+    R, T = np.full((len(df), h), np.nan), np.full((len(df), h), np.nan)
+    for k in range(1, h + 1):
+        r, t = df["rr"].shift(-k), df["tm"].shift(-k)
+        if fc is not None and k >= 2:
+            frr, ftm = (fc[c].reindex(df.index) if c in fc else pd.Series(np.nan, df.index)
+                        for c in (f"rr_fc{k}", f"tm_fc{k}"))
+            has = frr.notna() & ftm.notna()
+            r, t = (frr.where(has, r), ftm.where(has, t)) if mixed else (frr, ftm)
+        R[:, k - 1], T[:, k - 1] = r, t
+    return R, T
+
+
+# Andel av et GTS-døgn (06–06 UTC) i hver bolk av TARGET_HOURS når vi ikke vet når på døgnet det regnet
+_SHARE = (12 / 24, 6 / 24, 6 / 24, 5 / 24)
+
+
+def _next_day(df: pd.DataFrame, h: int, R: np.ndarray, T: np.ndarray, fc: pd.DataFrame | None) -> pd.DataFrame:
+    """Været på selve måldøgnet. Vannføringsdøgnet går fra midnatt til midnatt, men GTS-døgn t+h slutter kl. 06 UTC den
+    dagen. Regn og smelting etter kl. 06 ligger i GTS-døgn t+h+1, som modellen ellers aldri ser. I timesmodellen løfter
+    20 mm regn på dagtid i måldøgnet døgnmiddelet med 24 % i en typisk elv (median av 143 stasjoner)."""
+    swe0, Rf, Tf = _filled(df["swe"], R, T)
+    melt, rain, _, _ = snow_model(swe0.to_numpy(float), Rf, Tf)
+    f = pd.DataFrame({"rr_next": Rf[:, h], "tm_next": Tf[:, h], "melt_next": melt[:, h],
+                      "liq_next": melt[:, h] + rain[:, h]}, index=df.index)
+    for j, share in enumerate(_SHARE):
+        even = share * Rf[:, h if j else h - 1]
+        known = fc[f"rr_h{h}_{j}"].reindex(df.index).to_numpy(float) if fc is not None and f"rr_h{h}_{j}" in fc else np.nan
+        f[f"rr_t{j}"] = np.where(np.isnan(known), even, known)
+    return f
+
+
+def _today(X: pd.DataFrame) -> pd.Series:
+    """Utgangspunktet for dag 1, som tillegg til gårsdagens log-vannføring: snittet av det som alt er målt i dag og siste
+    nivå resten av døgnet. Ellers må trærne bruke det meste av kapasiteten på å gjenskape målingene. 0 uten målinger.
+
+    For dag 2–9 hjelper det ikke å starte fra siste måling: midt i en flomtopp blir prognosen da for høy."""
+    done = (X["hour"] + 1) / 24
+    now = np.expm1(X["lq_now"])
+    day = done * np.expm1(X["lq_sofar"]).fillna(now) + (1 - done) * now
+    return (np.log1p(day) - X["lq0"]).fillna(0.0)
 
 
 def _nowcast(hq: pd.Series, index: pd.DatetimeIndex, hour: int) -> pd.DataFrame:
     """Dagens timesmålinger for t+1 fram til `hour` UTC."""
+    if hq.empty:  # stasjon uten timesmålinger: alt mangler, men døgnmodellen kan fortsatt brukes
+        f = pd.DataFrame(np.nan, index=index, columns=["lq_now", *(f"dlq_now{k}h" for k in (3, 6, 12, 24)), "lq_sofar"])
+        return f.assign(hour=hour)
     lq = np.log1p(hq)
     sofar = lq.rolling(f"{hour + 1}h").mean()
     now = index + pd.Timedelta(days=1, hours=hour)
@@ -208,11 +289,12 @@ def _upstream(up: tuple[pd.Series, pd.Series, float], index: pd.DatetimeIndex, l
 
 def build(df: pd.DataFrame, h: int, weather: str | None = "gts", hq: pd.Series | None = None,
           hour: int | None = None, fc: pd.DataFrame | None = None,
-          up: tuple[pd.Series, pd.Series, float] | None = None) -> pd.DataFrame:
-    """Featurematrise for horisont h med mål `y` = log1p(q[t+h]) - log1p(q[t]).
+          up: tuple[pd.Series, pd.Series, float] | None = None, opts=()) -> pd.DataFrame:
+    """Featurematrise for horisont h med mål `y` = log1p(q[t+h]) - log1p(q[t]) - `base`.
 
     up: (døgn- og timesvannføring, feltandel) for stasjonen oppstrøms (`load_upstream`); uten den mangler
-    `up_*`-kolonnene, og modellen behandler dem som manglende verdier."""
+    `up_*`-kolonnene, og modellen behandler dem som manglende verdier.
+    opts: tillegg fra OPTIONS. `base` er 0 uten «today» og for h > 1."""
     parts = [_past(df)]
     if weather == "gts":
         parts.append(_future(df, h))
@@ -224,10 +306,15 @@ def build(df: pd.DataFrame, h: int, weather: str | None = "gts", hq: pd.Series |
         parts.append(_nowcast(hq, df.index, hour))
     if up is not None:
         parts.append(_upstream(up, df.index, parts[0]["lq0"], hour if hq is not None else None))
+    if "next" in opts:
+        fc = None if weather == "wx_perfect" else fc
+        R, T = future_weather(df, h + 1, fc, mixed=weather == "wx_mixed")
+        parts.append(_next_day(df, h, R, T, fc))
     X = pd.concat(parts, axis=1)
     if hq is not None:
         X["dlq_now"] = X["lq_now"] - X["lq0"]
-    X["y"] = np.log1p(df["q"].shift(-h)) - X["lq0"]
+    X["base"] = _today(X) if "today" in opts and h == 1 and hq is not None else 0.0
+    X["y"] = np.log1p(df["q"].shift(-h)) - X["lq0"] - X["base"]
     return X
 
 
@@ -287,32 +374,38 @@ def add_signature(X: pd.DataFrame, sig: dict, h: int) -> None:
 
 def dataset(stations: list[str], h: int, weather: str | None = "gts", nowcast: bool = True,
             fc_model: str = "ecmwf_ifs025", sig_until: str | bool | None = None,
-            upstream: bool = False) -> pd.DataFrame:
-    """Treningsdata for alle stasjoner. Kolonner utenom features: date, y, q0, q_true.
+            upstream: bool = False, opts=()) -> pd.DataFrame:
+    """Treningsdata for alle stasjoner. Kolonner utenom features: NON_FEATURES.
 
     sig_until: legg til feltsignaturer (`signature`) beregnet til og med denne datoen, eller fra all historikk
-    hvis True. upstream: legg til vannføring ved stasjonen oppstrøms (`up_*`)."""
+    hvis True. upstream: legg til vannføring ved stasjonen oppstrøms (`up_*`). opts: tillegg fra OPTIONS.
+
+    Vannføringen modellen gir, er expm1(lq0 + base + modell)."""
     parts = []
+    use_fc = weather in ("wx_fc", "wx_mixed")
     for st in stations:
         df = load_station(st)
         sig = signature(df, None if sig_until is True else sig_until) if sig_until else {}
         hq = load_hourly(st) if nowcast else None
         up = load_upstream(st) if upstream else None
-        fc = load_forecasts(st, fc_model) if weather in ("wx_fc", "wx_mixed") else None
+        fc = (issued_forecasts(st, fc_model) if opts else load_forecasts(st, fc_model)) if use_fc else None
         if weather == "wx_fc" and fc is None:  # ingen ekte prognoser: radene skal falle ut av testen, ikke få fasit
-            fc = pd.DataFrame(columns=[f"{v}_fc{k}" for v in ("rr", "tm") for k in HORIZONS], dtype=float)
+            fc = pd.DataFrame(columns=[f"{v}_fc{k}" for v in ("rr", "tm") for k in range(2, 11)], dtype=float)
         for hour in (HOURS if nowcast else (None,)):
-            X = build(df, h, weather, hq, hour, fc, up)
+            X = build(df, h, weather, hq, hour, fc, up, opts)
             X["station"] = st
             if sig:
                 add_signature(X, sig, h)
             X["q0"] = df["q"]
             X["q_true"] = df["q"].shift(-h)
-            parts.append(X.dropna(subset=["y", "lq0", "dlq1"]))
+            X = X.dropna(subset=["y", "lq0", "dlq1"])
+            if opts:  # halverer minnebruken; XGBoost regner uansett med float32
+                X = X.astype({c: "float32" for c in X.columns if c not in ("station", "q0", "q_true")})
+            parts.append(X)
     d = pd.concat(parts)
     d["station"] = d["station"].astype(pd.CategoricalDtype(stations))
     d.index.name = "date"
     return d.reset_index()
 
 
-NON_FEATURES = ("date", "y", "q0", "q_true")
+NON_FEATURES = ("date", "y", "q0", "q_true", "base")

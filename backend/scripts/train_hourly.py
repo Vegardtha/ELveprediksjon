@@ -24,33 +24,24 @@ import pandas as pd
 
 from elvepred import features, hourly
 from elvepred.evaluation import scores
-from elvepred.model.train import MODELS, QUANTILES, fit_quantile
+from elvepred.hourly import N_TREES, W_EVENT, weights
+from elvepred.model.train import COMPRESS, MODELS, QUANTILES, fit_quantile
 from elvepred.settings import DATA
 
 TRAIN_END, VAL_END = "2025-03-31 23:00", "2025-06-30 23:00"
 FLOOD_TEST = "2019-01-01"
 REPORT_K = [1, 3, 6, 12, 18, 24, 36, 48]
-# Early stopping stoppet p50 etter ~125 trær og ga klart dårligere test (NSE 24 t 0.69 mot 0.78 med 600)
-N_TREES = 800
 # Avstand til topp, feltsignatur og resesjonskurve (som hjelper døgnmodellen) ga ingen gevinst her (2026-11-02:
 # NSE likt til 24 t, -0.006/-0.010 ved 36/48 t), trolig fordi timesmodellen bare hadde ett år å lære av.
 NEW_FEATURES = False
-# historikk med fasitvær fra 1990 (se over), og vekt på hendelser som i døgnmodellen (bestemt av features)
+# historikk med fasitvær fra 1990 (se over)
 HISTORY = True
-W_EVENT = 3.0
 VARIANTS = {"arkiv": dict(history=False, w_event=1.0), "historikk": dict(history=True, w_event=1.0),
-            "historikk_vekt": dict(history=True, w_event=W_EVENT)}
-FINAL = "historikk_vekt" if HISTORY else "arkiv"
-
-
-def event(d: pd.DataFrame) -> np.ndarray:
-    """Meldt regn ≥ 10 mm innen k, endring ≥ 5 % siste 6 t, eller nær en topp godt over 72-timerssnittet."""
-    return ((d["rr_f"] >= 10) | (d["dlq6h"].abs() >= 0.05)
-            | (d["dlq_max72"] > -0.05) & (d["lq_max24"] - d["lq_mean72"] > 0.2)).to_numpy()
-
-
-def weights(d: pd.DataFrame, w_event: float) -> np.ndarray:
-    return 1 + (w_event - 1) * event(d)
+            "historikk_vekt": dict(history=True, w_event=W_EVENT),
+            # stasjon oppstrøms, samme time i går og forrige uke, smelting og regn veid etter alder (hourly.ADDED)
+            "nye_inndata": dict(history=True, w_event=W_EVENT, added=True)}
+# Den nyeste varianten brukes bare hvis den er best på valideringen (snitt av NSE over REPORT_K)
+CANDIDATES = ("historikk_vekt", "nye_inndata") if HISTORY else ("arkiv",)
 
 
 t0 = time.perf_counter()
@@ -60,8 +51,9 @@ stations = joblib.load(MODELS / "h1_p50.joblib")["stations"]
 sig_eval = {st: features.signature(features.load_station(st), TRAIN_END[:10]) for st in stations}
 sig_all = {st: features.signature(features.load_station(st)) for st in stations}
 d = hourly.dataset(stations, sig_eval if NEW_FEATURES else None, history=True)
-NEW = {"dlq_max72", "h_since_max72", "rec_k"} | set(next(iter(sig_eval.values())))
-cols = [c for c in d.columns if c not in hourly.NON_FEATURES and (NEW_FEATURES or c not in NEW)]
+NEW = set(hourly.NO_GAIN) | set(next(iter(sig_eval.values())))
+every = [c for c in d.columns if c not in hourly.NON_FEATURES and (NEW_FEATURES or c not in NEW)]
+columns = lambda cfg: every if cfg.get("added") else [c for c in every if c not in hourly.ADDED]
 arch, hist = d["wx_fc"].to_numpy() == 1, d["wx_fc"].to_numpy() == 0
 tr_arch = arch & (d.time <= TRAIN_END).to_numpy()
 tr_hist = hist & (d.time < FLOOD_TEST).to_numpy()
@@ -89,13 +81,17 @@ def metrics(t: pd.DataFrame, yhat: np.ndarray) -> dict:
     return out
 
 
-compare = {}
-for v, cfg in VARIANTS.items():
+compare, valid = {}, {}
+for v in CANDIDATES:  # legg til «arkiv» og «historikk» for å se hva historikken og vektene gir
+    cfg = VARIANTS[v]
     m = tr_arch | (tr_hist if cfg["history"] else False)
+    cols = columns(cfg)
     t1 = time.perf_counter()
     model = fit_quantile(d.loc[m, cols], d.loc[m, "y"], 0.5, N_TREES, sample_weight=weights(d[m], cfg["w_event"]))
     compare[v] = {name: metrics(t, model.predict(t[cols])) for name, t in tests.items()}
-    print(f"{v} trent på {time.perf_counter() - t1:.0f}s", flush=True)
+    valid[v] = float(np.mean([r["NSE"] for r in metrics(va, model.predict(va[cols])).values()]))
+    print(f"{v} trent på {time.perf_counter() - t1:.0f}s, NSE på valideringen {valid[v]:.4f}", flush=True)
+FINAL = max(CANDIDATES, key=valid.get)
 for name in tests:
     print(f"\n{name}: NSE | RMSE stigning | RMSE flom | skjevhet flom (log, < 0 er for lavt)")
     for k in REPORT_K:
@@ -106,6 +102,7 @@ for name in tests:
 
 # Kvantilmodeller for valgt variant, konform kalibrering per k på validering og test som før
 cfg = VARIANTS[FINAL]
+cols = columns(cfg)
 m = tr_arch | (tr_hist if cfg["history"] else False)
 t1 = time.perf_counter()
 w = weights(d[m], cfg["w_event"])
@@ -158,6 +155,6 @@ w = weights(d[m], cfg["w_event"])
 for n, a in QUANTILES.items():
     mdl = fit_quantile(d.loc[m, cols], d.loc[m, "y"], a, N_TREES, sample_weight=w)
     joblib.dump({"model": mdl, "cols": cols, "stations": stations, "signatures": sig_all if NEW_FEATURES else None},
-                MODELS / f"hourly_{n}.joblib")
+                MODELS / f"hourly_{n}.joblib", compress=COMPRESS)
 (MODELS / "hourly_calibration.json").write_text(json.dumps(calib, indent=1))
 print(f"endelige modeller trent på {time.perf_counter() - t1:.0f}s, totalt {time.perf_counter() - t0:.0f}s")

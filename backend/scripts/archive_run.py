@@ -4,6 +4,7 @@ Bruk: archive_run.py <arkivmappe> [modellversjon]
 Skriver <arkivmappe>/ÅÅÅÅ/MM/ÅÅÅÅ-MM-DDTHHMM.parquet med én rad per stasjon og mål:
   kind=day   døgnprognose, horizon 1..9 (dato = issue_date + horizon)
   kind=hour  timesprognose, horizon = timer etter issue_time
+p50_xgb, p50_net og p50_hour er XGBoost, nettet og timesmodellen (de første dagene) hver for seg, før de slås sammen og kalibreres.
 Målinger lagres ikke; de hentes fra HydAPI ved etterprøving.
 """
 import json
@@ -28,7 +29,8 @@ day = pd.DataFrame({
     "station": lat["station"], "kind": "day", "issue": lat["issue_date"], "target": lat["date"],
     "horizon": lat["horizon"], "q_now": lat["q_now"], "q_now_time": lat["q_now_time"],
     "q_yesterday": lat["q_yesterday"], "p10": lat["p10"], "p50": lat["p50"], "p90": lat["p90"],
-    "rr": lat["rr_forecast"], "tm": lat["tm_forecast"],
+    "rr": lat["rr_forecast"], "tm": lat["tm_forecast"], "p50_xgb": lat["p50_xgb"], "p50_net": lat["p50_net"],
+    "p50_hour": lat["p50_hour"],
 })
 
 hr = pd.read_parquet(P / "hourly.parquet")
@@ -57,7 +59,7 @@ def significant(x: pd.Series, n: int = 3) -> pd.Series:
     return pd.Series(r, index=x.index).astype("float32")
 
 
-for c in ["q_now", "q_yesterday", "p10", "p50", "p90"]:
+for c in ["q_now", "q_yesterday", "p10", "p50", "p90", "p50_xgb", "p50_net", "p50_hour"]:
     out[c] = significant(out[c])
 for c in ["rr", "tm"]:
     out[c] = out[c].round(1).astype("float32")

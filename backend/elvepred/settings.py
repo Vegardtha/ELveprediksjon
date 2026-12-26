@@ -6,7 +6,7 @@ from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND = ROOT / "backend"
-DATA = ROOT / "data"
+DATA = Path(os.environ.get("ELVEPRED_DATA") or ROOT / "data")  # egen datamappe, f.eks. til forsøk
 CONFIG = BACKEND / "config"
 
 load_dotenv(ROOT / ".env")

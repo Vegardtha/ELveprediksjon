@@ -41,6 +41,7 @@ def _load() -> dict:
     mtime = run.stat().st_mtime if run.exists() else 0
     if _cache.get("mtime") != mtime:
         metrics_path = DATA / "eval" / "metrics_fc.json"
+        prod_path = DATA / "eval" / "metrics_prod.json"
         hourly_path = DATA / "eval" / "metrics_hourly.json"
         _cache.update(
             mtime=mtime,
@@ -51,9 +52,15 @@ def _load() -> dict:
             obs=pd.read_parquet(OUT / "observed.parquet") if (OUT / "observed.parquet").exists() else None,
             hourly=pd.read_parquet(OUT / "hourly.parquet") if (OUT / "hourly.parquet").exists() else None,
             metrics=json.loads(metrics_path.read_text())["results"] if metrics_path.exists() else {},
+            metrics_prod=_scores(json.loads(prod_path.read_text())["results"]) if prod_path.exists() else {},
             metrics_hourly=json.loads(hourly_path.read_text())["results"] if hourly_path.exists() else {},
         )
     return _cache
+
+
+def _scores(results: dict) -> dict:
+    """Treffsikkerhet per dag og elv fra scripts/calibrate.py. Filer fra før nettet kom, har ikke «scores»."""
+    return {h: r["model"]["scores"] for h, r in results.items() if "scores" in r["model"]}
 
 
 def _clean(v):
@@ -116,11 +123,11 @@ def rivers():
 def river(rid: str):
     r = _river(rid)
     d = _load()
-    m = d["metrics"]
     # treffsikkerhet evalueres per målestasjon, på stasjonens primære seksjon
     mid = d["primary"].get(r["station"])
-    skill = [{"horizon": int(h), **{k: m[h][METRICS_KEY][mid].get(k) for k in ("NSE", "F1_paddleable")}}
-             for h in sorted(m, key=int) if mid in m[h].get(METRICS_KEY, {})]
+    m = d["metrics_prod"] or {h: x.get(METRICS_KEY, {}) for h, x in d["metrics"].items()}
+    skill = [{"horizon": int(h), **{k: m[h][mid].get(k) for k in ("NSE", "F1_paddleable")}}
+             for h in sorted(m, key=int) if mid in m[h]]
     mh = d["metrics_hourly"]
     skill_hourly = [{"hours": int(k), "NSE": v["model"][mid]["NSE"], "NSE_persistence": v["persistence"][mid]["NSE"]}
                     for k, v in sorted(mh.items(), key=lambda x: int(x[0])) if mid in v["model"]]

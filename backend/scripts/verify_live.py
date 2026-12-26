@@ -120,6 +120,13 @@ flow = flow.reindex(order(flow.index.get_level_values(0).unique()), level=0) if 
 pd.set_option("display.width", 250)
 print("\nVannføring per ledetid\n", flow.round(1).to_string())
 
+if "p50_net" in d and d["p50_net"].notna().any():  # kjøringer etter at nettet kom med
+    b = d[(d["kind"] == "day") & d["p50_net"].notna()]
+    parts = pd.DataFrame({n: np.expm1(logerr(b[c], b["q"]).groupby(b["horizon"]).mean()) * 100
+                          for n, c in (("XGBoost", "p50_xgb"), ("nettet", "p50_net"), ("timesmodellen", "p50_hour"),
+                                       ("sammen", "p50"), ("ingen endring", "q_now"))})
+    print("\nSnittfeil i % per dag, hver modell for seg\n", parts.round(1).to_string())
+
 # status og «padlbar»-sannsynlighet per seksjon, regnet fra stasjonsprognosen og dagens terskler
 secs = [r for r in load_rivers() if r.get("forecast") is not False and r.get("thresholds")]
 day = d[d["kind"] == "day"]

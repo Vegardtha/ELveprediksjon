@@ -48,6 +48,7 @@ GROUPS = {
     "noise": ("noise",),
     "melt": ("melt_fsum", "melt_flast2", "ros_fsum"),
     "up": ("up_share", "up_rel0", "up_rel_anom", "up_dlq1", "up_dlq3", "up_dlq_now", "up_dlq_now6h"),
+    "next": ("rr_next", "tm_next", "melt_next", "liq_next", "rr_t0", "rr_t1", "rr_t2", "rr_t3"),
 }
 
 # variant: featuregrupper som brukes, vekt på rader med ekte prognose (w_fc), vekt på hendelser med regn,
@@ -76,6 +77,9 @@ VARIANTS = {
     "prod_snow": dict(groups=("fc", "dyn", "sig", "rec", "up", "snow"), w_fc=2, w_ev=3, params={"max_leaves": 127}),
     # kontroll: én kolonne med tilfeldige tall viser hvor mye NSE svinger bare av at trærne bygges annerledes
     "prod_noise": dict(groups=("fc", "dyn", "sig", "rec", "up", "noise"), w_fc=2, w_ev=3, params={"max_leaves": 127}),
+    # været på selve måldøgnet etter kl. 06 UTC (features._next_day), oppå driftsoppsettet med snøsmelting
+    "prod_next": dict(groups=("fc", "dyn", "sig", "rec", "up", "snow", "next"), w_fc=2, w_ev=3,
+                      params={"max_leaves": 127}),
     "prod_melt": dict(groups=("fc", "dyn", "sig", "rec", "up", "melt"), w_fc=2, w_ev=3, params={"max_leaves": 127}),
     "trees1500": dict(params={"n_estimators": 1500}),
     "leaves63": dict(params={"max_leaves": 63}),
@@ -110,8 +114,8 @@ def rec_mask(d: pd.DataFrame, h: int) -> np.ndarray:
 results = {}
 for h in horizons:
     t0 = time.perf_counter()
-    mixed = features.dataset(stations, h, "wx_mixed", fc_model=FC_MODEL, sig_until=SIG_UNTIL, upstream=True)
-    real = features.dataset(stations, h, "wx_fc", fc_model=FC_MODEL, sig_until=SIG_UNTIL, upstream=True)
+    mixed = features.dataset(stations, h, "wx_mixed", fc_model=FC_MODEL, sig_until=SIG_UNTIL, upstream=True, opts=("next",))
+    real = features.dataset(stations, h, "wx_fc", fc_model=FC_MODEL, sig_until=SIG_UNTIL, upstream=True, opts=("next",))
     assert (mixed["date"].values == real["date"].values).all()
     mixed["noise"] = real["noise"] = np.random.default_rng(h).normal(size=len(mixed))
     print(f"h={h}: {len(mixed)} rader ({time.perf_counter() - t0:.0f}s)", flush=True)

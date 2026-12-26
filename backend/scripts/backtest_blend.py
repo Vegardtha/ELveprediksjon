@@ -56,7 +56,7 @@ for st in stations:
     issues = pd.DatetimeIndex(sub["date"] + pd.Timedelta(days=1) + pd.to_timedelta(sub["hour"], unit="h"))
     issues = issues[(issues > fc.index.min() + pd.Timedelta(days=6)) & (issues < fc.index.max() - pd.Timedelta(days=3))]
     issues = issues[q.reindex(issues).notna().to_numpy()].unique()
-    X = hourly.build(q, fc, g, issues, ks=list(ANCHOR_K) + CHECK_K, with_target=False)
+    X = hourly.build(q, fc, g, issues, ks=list(ANCHOR_K) + CHECK_K, with_target=False, up=hourly.load_upstream(st))
     X["station"] = pd.Categorical([st] * len(X), categories=stations)
     X["lp"] = X["lq_now"] + hm.predict(X[hcols])
     a = X[X.k.isin(ANCHOR_K)].groupby("time")["lp"].mean().rename("anchor").reset_index()
